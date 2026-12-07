@@ -13,9 +13,18 @@
 // the queue empty: the game wakes, samples input, renders, and that frame is shown
 // immediately. The macOS cursor is drawn by WindowServer and is never affected.
 //
+// Shared-texture flush (FL_SHARED_FLUSH, default on in the target process):
+// Wine's Media Foundation writes decoded video frames into D3D11 *shared* textures on a
+// separate video device (dxgi_surface_buffer Unlock -> CopySubresourceRegion) and never
+// calls Flush. That device never presents, so under DXMT the copy never reaches the GPU
+// and the game's render device, which opened the shared texture, only ever sees black
+// (e.g. Unity VideoPlayer in Blue Archive). The immediate context's copy methods are
+// wrapped so a copy whose destination is a shared texture is flushed right away.
+//
 // Environment (inherited from the Wine launch script through Steam):
-//   FL_FPS        target fps; unset/0 = pure passthrough
-//   FL_EXE        process basename(s) to limit, comma-separated (unset or "*" = any)
+//   FL_FPS        target fps; unset/0 = no frame limiting
+//   FL_EXE        process basename(s) to act on, comma-separated (unset or "*" = any)
+//   FL_SHARED_FLUSH  1 (default) flush after copies into shared textures, 0 = off
 //   FL_SPIN_US    busy-wait tail before the deadline in µs (default 0: measured no gain)
 //   FL_SYNC       -1 keep the game's SyncInterval (default), 0/1 force it
 //   FL_LOG        Windows path of a log file (optional)
@@ -26,6 +35,8 @@
 #define INITGUID  // define the IIDs here: linking libdxgi would import ourselves
 #include <windows.h>
 #include <dxgi1_2.h>
+#include <d3d11_1.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <wchar.h>
@@ -65,6 +76,7 @@ static PFN_CreateFactory2 g_CreateDXGIFactory2;
 static PFN_GetDebug1      g_DXGIGetDebugInterface1;
 
 static int  g_active;          // this process is the target and FL_FPS > 0
+static int  g_flush_active;    // this process is the target and FL_SHARED_FLUSH != 0
 static int  g_fps;
 static int  g_spin_us = 0;
 static int  g_sync = -1;
@@ -208,10 +220,247 @@ static HRESULT STDMETHODCALLTYPE hook_Present1(IDXGISwapChain1 *sc, UINT sync, U
     return hr;
 }
 
+// ---- shared-texture flush ----
+typedef void (STDMETHODCALLTYPE *PFN_CopySubresourceRegion)(ID3D11DeviceContext *, ID3D11Resource *, UINT,
+        UINT, UINT, UINT, ID3D11Resource *, UINT, const D3D11_BOX *);
+typedef void (STDMETHODCALLTYPE *PFN_CopyResource)(ID3D11DeviceContext *, ID3D11Resource *, ID3D11Resource *);
+typedef void (STDMETHODCALLTYPE *PFN_UpdateSubresource)(ID3D11DeviceContext *, ID3D11Resource *, UINT,
+        const D3D11_BOX *, const void *, UINT, UINT);
+
+#define CTX_SLOT(m) ((int)(offsetof(ID3D11DeviceContextVtbl, m) / sizeof(void *)))
+
+typedef void (STDMETHODCALLTYPE *PFN_GetImmediateContext)(ID3D11Device *, ID3D11DeviceContext **);
+
+#define DEV_SLOT(m) ((int)(offsetof(ID3D11DeviceVtbl, m) / sizeof(void *)))
+
+static struct {
+    void **vtbl;
+    PFN_CopySubresourceRegion csr;
+    PFN_CopyResource cr;
+    PFN_UpdateSubresource us;
+} g_ctx[MAX_VTBL];
+static volatile LONG g_ctx_count;
+static struct { void **vtbl; PFN_GetImmediateContext gic; } g_dev[MAX_VTBL];
+static volatile LONG g_dev_count;
+static volatile LONG g_flushes, g_flush_log_tick;
+
+static int find_ctx(void **vtbl) {
+    for (int i = 0; i < g_ctx_count; i++) if (g_ctx[i].vtbl == vtbl) return i;
+    return -1;
+}
+#define CTX(self) g_ctx[find_ctx(*(void ***)(self))]
+
+static int find_dev(void **vtbl) {
+    for (int i = 0; i < g_dev_count; i++) if (g_dev[i].vtbl == vtbl) return i;
+    return -1;
+}
+
+static int is_shared_texture(ID3D11Resource *res) {
+    if (!res) return 0;
+    D3D11_RESOURCE_DIMENSION dim;
+    ID3D11Resource_GetType(res, &dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return 0;
+    D3D11_TEXTURE2D_DESC d;
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)res, &d);
+    return (d.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
+                           D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) != 0;
+}
+
+static void *g_seen_ctx[4];
+static volatile LONG g_seen_ctx_count;
+
+static void log_tex(const char *what, void *who, ID3D11Resource *res) {
+    D3D11_TEXTURE2D_DESC d;
+    ID3D11Texture2D_GetDesc((ID3D11Texture2D *)res, &d);
+    log_line("%s %p tid=%lu tex=%p %ux%u fmt=%u bind=0x%x misc=0x%x usage=%u", what, who,
+             GetCurrentThreadId(), (void *)res, d.Width, d.Height, d.Format, d.BindFlags, d.MiscFlags, d.Usage);
+}
+
+static void flush_if_shared(ID3D11DeviceContext *ctx, ID3D11Resource *dst) {
+    if (!is_shared_texture(dst)) return;
+    int seen = 0;
+    for (LONG i = 0; i < g_seen_ctx_count && i < 4; i++) if (g_seen_ctx[i] == ctx) seen = 1;
+    if (!seen) {
+        LONG i = InterlockedIncrement(&g_seen_ctx_count) - 1;
+        if (i < 4) { g_seen_ctx[i] = ctx; log_tex("first shared copy on ctx", ctx, dst); }
+    }
+    ID3D11DeviceContext_Flush(ctx);
+    LONG n = InterlockedIncrement(&g_flushes);
+    LONG now = (LONG)(GetTickCount64() / 5000);   // at most one log line per 5 s
+    LONG last = g_flush_log_tick;
+    if (now != last && InterlockedCompareExchange(&g_flush_log_tick, now, last) == last)
+        log_line("shared-texture flushes so far: %ld (ctx vtbl=%p)", n, (void *)*(void ***)ctx);
+}
+
+static void STDMETHODCALLTYPE hook_CopySubresourceRegion(ID3D11DeviceContext *ctx, ID3D11Resource *dst,
+        UINT dsub, UINT x, UINT y, UINT z, ID3D11Resource *src, UINT ssub, const D3D11_BOX *box) {
+    CTX(ctx).csr(ctx, dst, dsub, x, y, z, src, ssub, box);
+    flush_if_shared(ctx, dst);
+}
+static void STDMETHODCALLTYPE hook_CopyResource(ID3D11DeviceContext *ctx, ID3D11Resource *dst,
+        ID3D11Resource *src) {
+    CTX(ctx).cr(ctx, dst, src);
+    flush_if_shared(ctx, dst);
+}
+static void STDMETHODCALLTYPE hook_UpdateSubresource(ID3D11DeviceContext *ctx, ID3D11Resource *dst,
+        UINT dsub, const D3D11_BOX *box, const void *data, UINT pitch, UINT dpitch) {
+    CTX(ctx).us(ctx, dst, dsub, box, data, pitch, dpitch);
+    flush_if_shared(ctx, dst);
+}
+
+// Patches one immediate-context class. Entries are published before the slots are
+// patched, so a hook never runs without its original.
+static void hook_context(ID3D11DeviceContext *ctx) {
+    if (!ctx) return;
+    void **vtbl = *(void ***)ctx;
+    if (find_ctx(vtbl) >= 0) return;
+    EnterCriticalSection(&g_hook_lock);
+    if (find_ctx(vtbl) < 0 && g_ctx_count < MAX_VTBL) {
+        int i = g_ctx_count;
+        g_ctx[i].vtbl = vtbl;
+        g_ctx[i].csr = (PFN_CopySubresourceRegion)vtbl[CTX_SLOT(CopySubresourceRegion)];
+        g_ctx[i].cr  = (PFN_CopyResource)vtbl[CTX_SLOT(CopyResource)];
+        g_ctx[i].us  = (PFN_UpdateSubresource)vtbl[CTX_SLOT(UpdateSubresource)];
+        MemoryBarrier();
+        g_ctx_count = i + 1;
+        patch_slot(vtbl, CTX_SLOT(CopySubresourceRegion), (void *)hook_CopySubresourceRegion);
+        patch_slot(vtbl, CTX_SLOT(CopyResource),          (void *)hook_CopyResource);
+        patch_slot(vtbl, CTX_SLOT(UpdateSubresource),     (void *)hook_UpdateSubresource);
+        log_line("hooked d3d11 context vtbl=%p (shared-texture flush)", (void *)vtbl);
+    }
+    LeaveCriticalSection(&g_hook_lock);
+}
+
+// Any device of this class that hands out its immediate context (as Wine's Media
+// Foundation does for the video device) gets that context's class hooked too, in case
+// it differs from the render device's (e.g. a multithread-protected device).
+typedef HRESULT (STDMETHODCALLTYPE *PFN_OpenSharedResource)(ID3D11Device *, HANDLE, REFIID, void **);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_OpenSharedResource1)(ID3D11Device1 *, HANDLE, REFIID, void **);
+static PFN_OpenSharedResource g_osr;
+static PFN_OpenSharedResource1 g_osr1;
+static volatile LONG g_osr_logged;
+
+static void log_open(const char *fn, void *dev, HANDLE h, HRESULT hr, void **out) {
+    if (InterlockedIncrement(&g_osr_logged) > 20) return;
+    log_line("%s dev=%p handle=%p hr=0x%08lx", fn, dev, h, hr);
+    if (SUCCEEDED(hr) && out && *out) {
+        ID3D11Texture2D *t = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)*out, &IID_ID3D11Texture2D, (void **)&t)) && t) {
+            log_tex("  opened on dev", dev, (ID3D11Resource *)t);
+            ID3D11Texture2D_Release(t);
+        }
+    }
+}
+static HRESULT STDMETHODCALLTYPE hook_OpenSharedResource(ID3D11Device *dev, HANDLE h, REFIID riid, void **out) {
+    HRESULT hr = g_osr(dev, h, riid, out);
+    log_open("OpenSharedResource", dev, h, hr, out);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE hook_OpenSharedResource1(ID3D11Device1 *dev, HANDLE h, REFIID riid, void **out) {
+    HRESULT hr = g_osr1(dev, h, riid, out);
+    log_open("OpenSharedResource1", dev, h, hr, out);
+    return hr;
+}
+
+// Wine's source reader copies every decoded frame into a texture from its own allocator,
+// created without D3D11_RESOURCE_MISC_SHARED even when the app (Unity) asked the video
+// processor for shared output. Unity then gets a null handle from GetSharedHandle and
+// shows nothing. Textures that a non-render device creates for video (DEFAULT usage,
+// SRV-bindable, unshared, single slice) are made shareable here; the flush above then
+// makes their contents visible to the render device.
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateTexture2D)(ID3D11Device *, const D3D11_TEXTURE2D_DESC *,
+        const D3D11_SUBRESOURCE_DATA *, ID3D11Texture2D **);
+static PFN_CreateTexture2D g_ct2d;
+static ID3D11Device *g_render_dev[4];
+static volatile LONG g_render_dev_count, g_forced_shared;
+
+static int is_render_device(ID3D11Device *dev) {
+    for (LONG i = 0; i < g_render_dev_count && i < 4; i++) if (g_render_dev[i] == dev) return 1;
+    return 0;
+}
+
+static HRESULT STDMETHODCALLTYPE hook_CreateTexture2D(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC *d,
+        const D3D11_SUBRESOURCE_DATA *init, ID3D11Texture2D **out) {
+    if (d && out && g_render_dev_count > 0 && !is_render_device(dev) &&
+        d->Usage == D3D11_USAGE_DEFAULT && d->CPUAccessFlags == 0 && d->MiscFlags == 0 &&
+        d->ArraySize == 1 && d->MipLevels == 1 && d->SampleDesc.Count == 1 &&
+        (d->BindFlags & D3D11_BIND_SHADER_RESOURCE) && d->Width >= 64 && d->Height >= 64 &&
+        (d->Format == DXGI_FORMAT_B8G8R8A8_UNORM || d->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+         d->Format == DXGI_FORMAT_R8G8B8A8_UNORM)) {
+        D3D11_TEXTURE2D_DESC sd = *d;
+        sd.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        HRESULT hr = g_ct2d(dev, &sd, init, out);
+        if (SUCCEEDED(hr)) {
+            LONG n = InterlockedIncrement(&g_forced_shared);
+            if (n <= 8) log_line("made shareable on dev %p: %ux%u fmt=%u bind=0x%x (#%ld)", (void *)dev,
+                                 d->Width, d->Height, d->Format, d->BindFlags, n);
+            return hr;
+        }
+        log_line("shareable create failed 0x%08lx, falling back", hr);
+    }
+    return g_ct2d(dev, d, init, out);
+}
+
+static void STDMETHODCALLTYPE hook_GetImmediateContext(ID3D11Device *dev, ID3D11DeviceContext **out) {
+    g_dev[find_dev(*(void ***)dev)].gic(dev, out);
+    if (out && *out) hook_context(*out);
+}
+
+static void hook_device(ID3D11Device *dev) {
+    void **vtbl = *(void ***)dev;
+    EnterCriticalSection(&g_hook_lock);
+    if (find_dev(vtbl) < 0 && g_dev_count < MAX_VTBL) {
+        int i = g_dev_count;
+        g_dev[i].vtbl = vtbl;
+        g_dev[i].gic = (PFN_GetImmediateContext)vtbl[DEV_SLOT(GetImmediateContext)];
+        MemoryBarrier();
+        g_dev_count = i + 1;
+        patch_slot(vtbl, DEV_SLOT(GetImmediateContext), (void *)hook_GetImmediateContext);
+        if (!g_osr) {
+            g_ct2d = (PFN_CreateTexture2D)vtbl[DEV_SLOT(CreateTexture2D)];
+            patch_slot(vtbl, DEV_SLOT(CreateTexture2D), (void *)hook_CreateTexture2D);
+            g_osr = (PFN_OpenSharedResource)vtbl[DEV_SLOT(OpenSharedResource)];
+            patch_slot(vtbl, DEV_SLOT(OpenSharedResource), (void *)hook_OpenSharedResource);
+            ID3D11Device1 *d1 = NULL;
+            if (SUCCEEDED(ID3D11Device_QueryInterface(dev, &IID_ID3D11Device1, (void **)&d1)) && d1) {
+                if (*(void ***)d1 == vtbl) {
+                    int slot = (int)(offsetof(ID3D11Device1Vtbl, OpenSharedResource1) / sizeof(void *));
+                    g_osr1 = (PFN_OpenSharedResource1)vtbl[slot];
+                    patch_slot(vtbl, slot, (void *)hook_OpenSharedResource1);
+                }
+                ID3D11Device1_Release(d1);
+            }
+        }
+        log_line("hooked d3d11 device vtbl=%p (render device %p)", (void *)vtbl, (void *)dev);
+    }
+    LeaveCriticalSection(&g_hook_lock);
+}
+
+// Hooks the device and immediate-context classes behind a swapchain.
+static void hook_context_from_swapchain(IUnknown *sc) {
+    ID3D11Device *dev = NULL;
+    if (FAILED(IDXGISwapChain_GetDevice((IDXGISwapChain *)sc, &IID_ID3D11Device, (void **)&dev)) || !dev)
+        return;
+    if (!is_render_device(dev)) {
+        LONG i = InterlockedIncrement(&g_render_dev_count) - 1;
+        if (i < 4) g_render_dev[i] = dev;   // not AddRef'd: compared by address only
+    }
+    hook_device(dev);
+    ID3D11DeviceContext *ctx = NULL;
+    ID3D11Device_GetImmediateContext(dev, &ctx);   // through the hook: hooks the context class
+    if (ctx) {
+        log_line("swapchain device=%p immediate ctx=%p", (void *)dev, (void *)ctx);
+        ID3D11DeviceContext_Release(ctx);
+    }
+    ID3D11Device_Release(dev);
+}
+
 static void hook_swapchain(IUnknown *obj) {
     if (!obj) return;
     void **vtbl = *(void ***)obj;
     EnterCriticalSection(&g_hook_lock);
+    if (g_flush_active) hook_context_from_swapchain(obj);
+    if (!g_active) { LeaveCriticalSection(&g_hook_lock); return; }
     if (find_sc(vtbl) < 0 && g_sc_count < MAX_VTBL) {
         int i = g_sc_count++;
         g_sc[i].vtbl = vtbl;
@@ -267,7 +516,7 @@ static HRESULT STDMETHODCALLTYPE hook_CreateSwapChainForComposition(IDXGIFactory
 }
 
 static void hook_factory(void *obj) {
-    if (!g_active || !obj) return;
+    if ((!g_active && !g_flush_active) || !obj) return;
     IUnknown *unk = (IUnknown *)obj;
     void **vtbl = *(void ***)unk;
     EnterCriticalSection(&g_hook_lock);
@@ -353,12 +602,22 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     g_sync = env_int("FL_SYNC", -1);
     if (g_sync > 4) g_sync = 4;
 
-    if (g_fps > 0 && process_matches()) {
+    int match = process_matches();
+    if (g_fps > 0 && match) {
         g_active = 1;
         QueryPerformanceFrequency(&g_qpf);
         g_NtDelayExecution = (PFN_NtDelayExecution)GetProcAddress(
             GetModuleHandleA("ntdll.dll"), "NtDelayExecution");
         log_line("active: fps=%d spin_us=%d sync=%d", g_fps, g_spin_us, g_sync);
+    }
+    // Without FL_EXE the proxy would act on every DXGI program, so the flush needs an
+    // explicit target (FL_EXE) or an explicit FL_SHARED_FLUSH=1.
+    char exe[8];
+    int have_exe = GetEnvironmentVariableA("FL_EXE", exe, sizeof exe) > 0;
+    int flush = env_int("FL_SHARED_FLUSH", have_exe ? 1 : 0);
+    if (flush && match) {
+        g_flush_active = 1;
+        log_line("active: shared-texture flush");
     }
     return TRUE;
 }
