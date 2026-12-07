@@ -147,6 +147,7 @@ Wine prefix의 다른 부분은 건드리지 말고, 위험할 수 있는 작업
 | `FL_SYNC` | `-1` | `-1`은 게임의 SyncInterval 그대로, `0`은 VSync 강제 끄기, `1`~`4`는 강제 지정 |
 | `FL_SPIN_US` | `0` | 대기 마감 직전 N마이크로초 동안 바쁜 대기. Apple Silicon에서 정확도 이득이 없어서 기본은 끔 |
 | `FL_REAL_DXGI` | `<system32>\dxgi_orig.dll` | 진짜 dxgi 경로 |
+| `FL_SHARED_FLUSH` | `FL_EXE`가 있으면 `1`, 없으면 `0` | DXMT에서 Unity 게임 영상이 안 나오는 문제 수정 (호환성 참고). `FL_FPS` 없이도 동작하고 `0`이면 끔 |
 
 ## 동작 확인
 
@@ -191,6 +192,7 @@ DXMT를 업데이트하거나 다시 설치하면 `system32\dxgi.dll`이 덮어�
 - **Wine 내장 wined3d dxgi**: 동작하지 **않아요**. 내장 d3d11이 dxgi의 비공개 export를 필요로 하기 때문이에요. `setup.sh`는 `--force` 없이는 설치를 거부합니다.
 - **GPTK / D3DMetal / CrossOver**: 테스트하지 않음
 - **32비트 게임**: 지원 안 함 (프록시가 64비트 전용)
+- **인게임 영상이 안 나옴 (DXMT의 Unity VideoPlayer)**: Wine의 Media Foundation 소스 리더가 디코딩한 프레임을 공유할 수 없는 텍스처로 복사해서, 게임이 `GetSharedHandle`에서 null을 받고 아무것도 그리지 않아요 ([frankea/Whisky#308](https://github.com/frankea/Whisky/issues/308)). `FL_EXE`와 맞는 프로세스에서는 렌더링 디바이스가 아닌 디바이스가 만드는 영상 텍스처를 공유 가능하게 만들고, 공유 텍스처로 복사한 뒤 flush해요. 게임 렌더링 디바이스는 건드리지 않아요. 블루 아카이브에서 확인했고, flush는 `test/sharedflush.c`로 테스트해요.
 
 ## ⚠️ 안티치트 주의
 

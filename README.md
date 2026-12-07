@@ -139,6 +139,7 @@ If you only have a chat assistant, paste the same text plus the output of `./set
 | `FL_SYNC` | `-1` | `-1` keep the game's SyncInterval; `0` force VSync off; `1`–`4` force it |
 | `FL_SPIN_US` | `0` | Busy-wait the last N µs before each deadline. Measured no accuracy gain on Apple Silicon, so off |
 | `FL_REAL_DXGI` | `<system32>\dxgi_orig.dll` | Path of the real dxgi |
+| `FL_SHARED_FLUSH` | `1` when `FL_EXE` is set, else `0` | Video fix for Unity games on DXMT (see Compatibility). Works without `FL_FPS`; `0` turns it off |
 
 ## Check that it works
 
@@ -183,6 +184,7 @@ Updating or reinstalling DXMT overwrites `system32\dxgi.dll`; just run `./setup.
 - **Wine's builtin wined3d dxgi**: does **not** work (its d3d11 needs private dxgi exports); `setup.sh` refuses unless `--force`.
 - **GPTK / D3DMetal / CrossOver**: untested.
 - **32-bit games**: not supported (the proxy is 64-bit only).
+- **Black/missing in-game video (Unity VideoPlayer on DXMT)**: Wine's Media Foundation source reader copies each decoded frame into a texture that isn't shareable, so the game gets a null handle from `GetSharedHandle` and draws nothing ([frankea/Whisky#308](https://github.com/frankea/Whisky/issues/308)). For processes matching `FL_EXE`, the proxy makes the textures that non-render devices create for video shareable and flushes after copies into shared textures. The game's own render device is left alone. Tested with Blue Archive; `test/sharedflush.c` covers the flush.
 
 ## ⚠️ Anti-cheat
 
